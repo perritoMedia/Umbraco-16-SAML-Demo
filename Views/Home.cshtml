@@ -1,0 +1,26 @@
+﻿@using Umbraco.Cms.Web.Common.PublishedModels;
+@inherits Umbraco.Cms.Web.Common.Views.UmbracoViewPage
+@{
+	Layout = null;
+}
+
+
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Umbraco SAML Demo</title>
+</head>
+<body>
+    <h1>Welcome to the Umbraco 16 SAML Demo</h1>
+
+    @if (User?.Identity?.IsAuthenticated ?? false)
+    {
+        <p>✅ You are logged in as <strong>@User.Identity.Name</strong></p>
+        <a href="/saml2/logout">Logout</a>
+    }
+    else
+    {
+        <a href="/saml2/login">Login with SSO</a>
+    }
+</body>
+</html>
