@@ -1,70 +1,78 @@
 ﻿// Creates the ASP.NET Core builder (standard .NET 8 style).
+
+using System.Security.Claims;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
+using Microsoft.AspNetCore.Authentication.OpenIdConnect;
 using Microsoft.AspNetCore.CookiePolicy;
 using Microsoft.AspNetCore.HttpOverrides;
-using Sustainsys.Saml2;
-using Sustainsys.Saml2.AspNetCore2;
-using Sustainsys.Saml2.Metadata;
+using Microsoft.AspNetCore.Identity;
+using Umbraco16Demo.Services;
 
 WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
 
-// registers MVC and attribute routing so Sustainsys controllers can be
-// found BEFORE umbraco locks services
-builder.Services.AddControllers();
 
-// Umbraco runs everything through its own routing (UseUmbraco()
-// so Sustainsys middleware needs inserting BEFORE Umbracos endpoint
-// mapping so /saml2/login reach the SAML middleware otherwise
-// they get intercepted by Umbraco routing
-var auth = builder.Services.AddAuthentication(options =>
+//builder.Services.AddControllers();
+builder.Services.AddScoped<AzureAdMemberService>();
+
+var azureAdConfig = builder.Configuration.GetSection("Authentication:AzureAd");
+
+builder.Services
+    .AddAuthentication(options =>
     {
-        // Registers cookie + SAML handlers
         options.DefaultScheme = CookieAuthenticationDefaults.AuthenticationScheme;
-        options.DefaultSignInScheme = CookieAuthenticationDefaults.AuthenticationScheme;
-        options.DefaultChallengeScheme = Saml2Defaults.Scheme;
-    });
-
-auth.AddCookie(CookieAuthenticationDefaults.AuthenticationScheme, o =>
-{
-    o.Cookie.Name = ".Perrito.Auth";
-    o.Cookie.Path = "/";
-    o.Cookie.HttpOnly = true;
-    o.Cookie.SecurePolicy = CookieSecurePolicy.Always;
-    o.Cookie.SameSite = SameSiteMode.None;
-    // required for Azure redirect
-}); // Use cookies to persist authentication once logged in.
-
-    // Use SAML2 to obtain authentication if the user isn’t logged in.
-auth.AddSaml2(options =>
+        options.DefaultChallengeScheme = OpenIdConnectDefaults.AuthenticationScheme;
+    })
+    .AddOpenIdConnect(OpenIdConnectDefaults.AuthenticationScheme, options =>
     {
-        var saml = builder.Configuration.GetSection("saml2");
-        //options.SPOptions.ModulePath = "/saml2";
+        options.Authority = azureAdConfig["Authority"];
+        options.ClientId = azureAdConfig["ClientId"];
+        options.ClientSecret = azureAdConfig["ClientSecret"];
 
-        
-        options.SPOptions.EntityId = new EntityId(saml["Issuer"]);
-        options.SPOptions.ReturnUrl = new Uri("https://serco.perrito.co.uk/");
+        options.ResponseType = "code";
+        options.CallbackPath = "/signin-oidc";
 
-    var idp = new IdentityProvider(new EntityId(saml["IdPEntityId"]), options.SPOptions)
-    {
-        MetadataLocation = saml["IdPMetadata"],
-            LoadMetadata = true,
-            AllowUnsolicitedAuthnResponse = true
+        options.SignInScheme = null;
+
+        options.SaveTokens = true;
+        options.GetClaimsFromUserInfoEndpoint = true;
+
+        // localhost
+        options.NonceCookie.SameSite = SameSiteMode.None;
+        options.CorrelationCookie.SameSite = SameSiteMode.None;
+
+        options.NonceCookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;
+        options.CorrelationCookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;
+
+        options.RequireHttpsMetadata = true;
+
+        options.Events = new OpenIdConnectEvents
+        {
+            OnTokenValidated = async ctx =>
+            {
+                var memberService =
+                    ctx.HttpContext.RequestServices
+                        .GetRequiredService<AzureAdMemberService>();
+
+                var member = memberService.GetOrCreateMember(ctx.Principal);
+
+                // Strip Azure AD group claims to keep cookie small
+                if (ctx.Principal.Identity is ClaimsIdentity identity)
+                {
+                    foreach (var claim in identity.FindAll("groups").ToList())
+                    {
+                        identity.RemoveClaim(claim);
+                    }
+                }
+
+                await memberService.SignInAsync(member);
+            }
         };
-
-        options.IdentityProviders.Add(idp);
-
-        //options.Notifications.AcsCommandResultCreated = (result, samlResponse) =>
-        //{
-        //    Console.WriteLine($"AcsCommandResultCreated: {result.Principal?.Identity?.Name}");
-        //};
-
-        //options.Notifications.SignInCommandResultCreated = (result, samlResponse) =>
-        //{
-        //    Console.WriteLine("SignInCommandResultCreated – cookie should be issued now");
-        //};
     });
 
-   
+
+
+
 
 
 
@@ -92,21 +100,24 @@ WebApplication app = builder.Build();
 // Runs Umbraco’s internal dependency injection and database boot process.
 await app.BootUmbracoAsync();
 
-app.UseForwardedHeaders(new ForwardedHeadersOptions
+app.MapGet("/login", (HttpContext ctx) =>
 {
-    ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto,
-    RequireHeaderSymmetry = false,
-    ForwardLimit = null
+    return Results.Challenge(
+        new AuthenticationProperties { RedirectUri = "/" },
+        new[] { OpenIdConnectDefaults.AuthenticationScheme }
+    );
 });
 
-app.UseCookiePolicy(new CookiePolicyOptions
+app.MapGet("/logout", async (HttpContext ctx) =>
 {
-    MinimumSameSitePolicy = SameSiteMode.None,
-    HttpOnly = HttpOnlyPolicy.Always,
-    Secure = CookieSecurePolicy.Always
+    await ctx.SignOutAsync(OpenIdConnectDefaults.AuthenticationScheme);
+    await ctx.SignOutAsync(); // cookie
+    return Results.Redirect("/");
 });
 
-//app.UseRouting();
+
+app.UseRouting();
+
 
 // Add auth middleware BEFORE Umbraco
 // Processes login and [Authorize] checks
@@ -115,38 +126,11 @@ app.UseAuthorization(); // enforces [Authorize] attributes on controllers, Razor
 
 //app.MapControllers();
 
-// Handle all /Saml2/* requests before Umbraco routing
-//app.MapWhen(ctx =>
-//    {
-//        var path = ctx.Request.Path.Value ?? "";
-//        return path.StartsWith("/saml2", StringComparison.OrdinalIgnoreCase);
-//    },
-//    samlApp =>
-//    {
-//        samlApp.UseRouting();
-//        samlApp.UseAuthentication();
-//        samlApp.UseAuthorization();
-//        samlApp.UseEndpoints(endpoints => endpoints.MapControllers());
-//    });
 
 
 //app.MapControllerRoute(
 //    name: "default",
 //    pattern: "{controller=Home}/{action=Index}/{id?}");
-
-app.MapWhen(
-    ctx => ctx.Request.Path.StartsWithSegments("/saml2", StringComparison.OrdinalIgnoreCase),
-    samlApp =>
-    {
-        samlApp.UseRouting();
-        samlApp.UseAuthentication();
-        samlApp.UseAuthorization();
-        samlApp.UseEndpoints(endpoints =>
-        {
-            endpoints.MapControllers();
-        });
-    }
-);
 
 
 // Configures Umbraco’s middleware in the request pipeline.
