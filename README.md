@@ -1,2 +1,2 @@
-# Umbraco 16 SAML Demo
+# Umbraco 16 Auth Demo
 
